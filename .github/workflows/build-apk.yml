@@ -147,7 +147,7 @@ jobs:
             exit 1
           fi
 
-          for D in "${ANDROID_SDK_HOME:-$HOME}/.android" "${ANDROID_PREFS_ROOT:-$HOME}/.android" "${ANDROID_USER_HOME:-$HOME}" "${ANDROID_USER_HOME:-$HOME}/.android" "${ANDROID_HOME:-$HOME}/.android" "${ANDROID_SDK_ROOT:-$HOME}/.android"; do
+          for D in "${ANDROID_SDK_HOME:-$HOME}/.android" "${ANDROID_PREFS_ROOT:-$HOME}/.android" "${ANDROID_USER_HOME:-$HOME}/.android" "${ANDROID_HOME:-$HOME}/.android" "${ANDROID_SDK_ROOT:-$HOME}/.android"; do
             if [ "$D" != "$HOME/.android" ]; then
               mkdir -p "$D"
               cp -f "$KS" "$D/debug.keystore"
