@@ -1,11 +1,14 @@
-# Sesame-AG 自动构建
-# 触发方式：
-#   1) schedule —— 每天 UTC 01:00（北京时间 09:00）轮询上游 tag，发现新版本自动构建并推送方糖通知
-#   2) workflow_dispatch —— 手动触发，ref / appVersion 留空则自动取上游最新
+# Sesame-AG 自动构建（固定签名强制版）
+# 触发：schedule 每天 UTC 01:00（北京 09:00）轮询上游 tag；workflow_dispatch 手动
 #
-# 需要的仓库 Secret：
-#   KEYSTORE_BASE64      固定签名 keystore（可选，缺失则签名不固定，无法覆盖升级）
-#   SERVERCHAN_SENDKEY   方糖 / Server 酱 SendKey（缺失则跳过推送）
+# 与旧版的关键差异：
+#   1) KEYSTORE_BASE64 缺失或无效时直接失败，不再静默用默认 debug 签名
+#   2) 导入时动态解析别名并强制 destalias=androiddebugkey，同时写入所有可能的 .android 目录
+#   3) 构建后对所有 release APK 硬校验证书 SHA-256，不符立即 fail，不产出产物
+#
+# 需要的 Secret：
+#   KEYSTORE_BASE64      固定签名 keystore（PKCS12，storepass=android，纯 base64 单行）—— 必填
+#   SERVERCHAN_SENDKEY   方糖 SendKey（缺失则跳过推送）
 
 name: Build APK
 
@@ -29,6 +32,7 @@ permissions:
 
 env:
   UPSTREAM: Sesame-AG/Sesame-AG
+  EXPECTED_CERT_SHA256: "6609f7f0c5ae98bd8450d571355f9ecb07c486af0b3fbb2ed790494db1203f70"
 
 jobs:
   detect:
@@ -98,17 +102,59 @@ jobs:
           yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
           "$SDKMANAGER" "platform-tools" "platforms;android-37.0" "build-tools;37.0.0"
 
-      - name: Restore fixed signing keystore
+      - name: Restore fixed signing keystore (strict)
         env:
           KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
-          set -e
-          if [ -z "$KS_B64" ]; then echo "::warning::未配置 Secret KEYSTORE_BASE64，本次签名不固定，无法覆盖升级"; exit 0; fi
+          set -euo pipefail
+          if [ -z "${KS_B64:-}" ]; then
+            echo "::error::Secret KEYSTORE_BASE64 未配置或为空，无法保证固定签名，已中止（不再用默认 debug 签名出包）"
+            exit 1
+          fi
+          P12="$RUNNER_TEMP/ci-keystore.p12"
+          printf '%s' "$KS_B64" | tr -d '[:space:]' | base64 -d > "$P12"
+          SIZE=$(stat -c%s "$P12")
+          echo "解码后 keystore 大小: $SIZE 字节"
+          if [ "$SIZE" -lt 1000 ]; then
+            echo "::error::KEYSTORE_BASE64 解码结果异常（$SIZE 字节），Secret 内容可能被截断或含非 base64 字符"
+            exit 1
+          fi
+          head -c 2 "$P12" | xxd | head -1
+
+          ALIAS=$(keytool -J-Duser.language=en -list -keystore "$P12" -storetype PKCS12 -storepass android 2>/dev/null \
+                  | awk -F, '/PrivateKeyEntry/{gsub(/^[ \t]+|[ \t]+$/,"",$1); print $1; exit}')
+          if [ -z "${ALIAS:-}" ]; then
+            echo "::error::无法从 PKCS12 中解析出私钥别名，keystore 或密码(android)不对"
+            exit 1
+          fi
+          echo "源 keystore 别名: $ALIAS"
+
+          KS="$HOME/.android/debug.keystore"
           mkdir -p "$HOME/.android"
-          printf '%s' "$KS_B64" | base64 -d > "$RUNNER_TEMP/ci-keystore.p12"
+          rm -f "$KS"
           keytool -importkeystore -noprompt \
-            -srckeystore "$RUNNER_TEMP/ci-keystore.p12" -srcstoretype PKCS12 -srcstorepass android \
-            -destkeystore "$HOME/.android/debug.keystore" -deststoretype JKS -deststorepass android
+            -srckeystore "$P12" -srcstoretype PKCS12 -srcstorepass android -srcalias "$ALIAS" \
+            -destkeystore "$KS" -deststoretype JKS -deststorepass android -destkeypass android -destalias androiddebugkey
+
+          keytool -J-Duser.language=en -list -keystore "$KS" -storepass android | grep -q "androiddebugkey" \
+            || { echo "::error::导入后未找到 androiddebugkey 别名"; exit 1; }
+
+          FP=$(keytool -J-Duser.language=en -list -v -keystore "$KS" -storepass android -alias androiddebugkey \
+               | grep -i "SHA256:" | head -1 | sed 's/.*SHA256:[[:space:]]*//' | tr -d ':' | tr 'A-F' 'a-f')
+          echo "导入后证书 SHA-256: $FP"
+          if [ "$FP" != "$EXPECTED_CERT_SHA256" ]; then
+            echo "::error::导入的证书指纹与预期不符（期望 $EXPECTED_CERT_SHA256）"
+            exit 1
+          fi
+
+          for D in "${ANDROID_SDK_HOME:-$HOME}/.android" "${ANDROID_PREFS_ROOT:-$HOME}/.android"; do
+            if [ "$D" != "$HOME/.android" ]; then
+              mkdir -p "$D"
+              cp -f "$KS" "$D/debug.keystore"
+              echo "已同步 keystore 到: $D/debug.keystore"
+            fi
+          done
+          echo "固定签名 keystore 已就位，指纹校验通过"
 
       - name: Build release APK (R8)
         run: |
@@ -117,14 +163,21 @@ jobs:
           ./gradlew --no-daemon --stacktrace :app:assembleRelease -PappVersion="${{ needs.detect.outputs.version }}"
           ls -lh app/build/outputs/apk/release/
 
-      - name: Verify release signature
+      - name: Verify release signature (hard gate)
         run: |
-          set -e
+          set -euo pipefail
           APKSIGNER="$ANDROID_HOME/build-tools/37.0.0/apksigner"
-          for f in app/build/outputs/apk/release/*arm64*.apk; do
-            echo "== $(basename "$f")"
-            "$APKSIGNER" verify --print-certs "$f" | grep -E "SHA-256|DN:" || true
+          FAIL=0
+          for f in app/build/outputs/apk/release/*.apk; do
+            GOT=$("$APKSIGNER" verify --print-certs "$f" | sed -n 's/.*certificate SHA-256 digest: //p' | head -1 | tr -d ':' | tr 'A-F' 'a-f')
+            echo "== $(basename "$f") => ${GOT:-<无签名信息>}"
+            if [ "$GOT" != "$EXPECTED_CERT_SHA256" ]; then
+              echo "::error::$(basename "$f") 签名不是固定证书，已中止上传"
+              FAIL=1
+            fi
           done
+          if [ "$FAIL" -ne 0 ]; then exit 1; fi
+          echo "全部 release APK 签名校验通过，后续版本可覆盖升级"
 
       - name: Build debug APK
         run: |
@@ -191,5 +244,6 @@ jobs:
             echo "- tag: \`${{ needs.detect.outputs.tag }}\`"
             echo "- 触发方式: ${{ github.event_name }}"
             echo "- 构建状态: ${{ job.status }}"
+            echo "- 固定签名: \`${{ env.EXPECTED_CERT_SHA256 }}\`（已硬校验）"
             echo "- 方糖推送: ${{ secrets.SERVERCHAN_SENDKEY != '' && '已发送' || '未配置 Secret，跳过' }}"
           } >> "$GITHUB_STEP_SUMMARY"
