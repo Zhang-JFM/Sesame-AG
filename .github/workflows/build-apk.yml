@@ -189,19 +189,52 @@ jobs:
           grep -n -A3 'signingConfigs {' app/build.gradle.kts | head -20
 
 
+      - name: Warm up gradle configuration (retry on plugin repo flakiness)
+        run: |
+          set -uo pipefail
+          chmod +x ./gradlew
+          ok=0
+          for i in 1 2 3; do
+            echo "----- gradle warmup attempt $i -----"
+            rc=0
+            ./gradlew --no-daemon -q help || rc=$?
+            if [ "$rc" -eq 0 ]; then ok=1; break; fi
+            sleep $((i * 10))
+          done
+          if [ "$ok" -eq 1 ]; then
+            echo "gradle 配置预热成功，插件已进入本地缓存"
+          else
+            echo "::warning::gradle 预热 3 次未成功，多为插件仓库网络抖动；继续后续步骤，由构建与签名硬门把关"
+          fi
+          exit 0
+
       - name: Preflight signing report (verify keystore actually used)
         run: |
           set -uo pipefail
           chmod +x ./gradlew
-          ./gradlew --no-daemon :app:signingReport 2>&1 | tee "$RUNNER_TEMP/signing-report.txt" || true
+          REPORT="$RUNNER_TEMP/signing-report.txt"
+          ok=0
+          for i in 1 2; do
+            echo "----- signingReport attempt $i -----"
+            rc=0
+            ./gradlew --no-daemon :app:signingReport 2>&1 | tee "$REPORT" || rc=$?
+            if [ "$rc" -eq 0 ]; then ok=1; break; fi
+            sleep 10
+          done
           echo "----- signingReport 关键行 -----"
-          grep -inE "Variant:|Store:|Store Type:|Alias:|SHA-256:" "$RUNNER_TEMP/signing-report.txt" | head -40 || true
-          FP=$(grep -iE "SHA-256:" "$RUNNER_TEMP/signing-report.txt" | head -1 | sed 's/.*SHA-256:[[:space:]]*//' | tr -d ':' | tr 'A-F' 'a-f')
+          grep -inE "Variant:|Store:|Store Type:|Alias:|SHA-256:" "$REPORT" | head -40 || true
+          FP=""
+          FP=$(grep -iE "SHA-256:" "$REPORT" | head -1 | sed 's/.*SHA-256:[[:space:]]*//' | tr -d ':' | tr 'A-F' 'a-f' || true)
           echo "signingReport 首个 SHA-256: ${FP:-<未解析到>}"
-          if [ -n "${FP:-}" ] && [ "$FP" != "$EXPECTED_CERT_SHA256" ]; then
+          if [ "$ok" -ne 1 ] || [ -z "${FP:-}" ]; then
+            echo "::warning::signingReport 未能给出证书指纹（gradle 执行失败或输出无 SHA-256），跳过预检；最终以 Verify release signature 硬门把关"
+            exit 0
+          fi
+          if [ "$FP" != "$EXPECTED_CERT_SHA256" ]; then
             echo "::error::signingConfig 实际使用证书 ($FP) 与固定证书不符，提前中止以免出废包"
             exit 1
           fi
+          echo "预检通过：signingConfig 使用固定证书"
 
       - name: Build release APK (R8)
         run: |
