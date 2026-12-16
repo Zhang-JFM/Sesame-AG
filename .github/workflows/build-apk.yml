@@ -89,6 +89,22 @@ jobs:
           ref: ${{ needs.detect.outputs.tag }}
           fetch-depth: 0
 
+      # ===== A 方案：调度层僵尸任务修复补丁 =====
+      # 从本 fork 拉取补丁脚本并应用，锚点不匹配会直接 fail，避免带病出包。
+      - name: Apply scheduler zombie-task fix (plan A)
+        run: |
+          set -euo pipefail
+          SCRIPT_URL="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${{ github.sha }}/.ci/patch-scheduler.py"
+          echo "补丁脚本来源: $SCRIPT_URL"
+          if ! curl -fsSL --retry 3 --retry-delay 2 "$SCRIPT_URL" -o "$RUNNER_TEMP/patch-scheduler.py"; then
+            echo "::error::补丁脚本下载失败，当前提交可能未包含 .ci/patch-scheduler.py"
+            exit 1
+          fi
+          python3 "$RUNNER_TEMP/patch-scheduler.py"
+          echo "----- 补丁后关键代码校验 -----"
+          grep -n "ZOMBIE_COOLDOWN_MS\|releaseSlotOnce\|isZombieCoolingDown" app/src/main/java/io/github/aoguai/sesameag/task/TaskRunner.kt
+          grep -n "versionCode = gitCommitCount + 100" app/build.gradle.kts
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
